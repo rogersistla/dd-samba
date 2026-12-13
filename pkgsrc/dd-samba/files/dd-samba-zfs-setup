@@ -1,0 +1,131 @@
+#!/bin/sh
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+# If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# dd-samba-zfs-setup: prepare a ZFS dataset for Samba and add a share for it to
+# smb.conf using the native ZFS NFSv4 ACL module (vfs_zfsacl).
+#
+#   dd-samba-zfs-setup [--share NAME] [--mountpoint DIR] [--owner USER]
+#                      [--group GROUP] [--mode OCTAL] [--no-mixed-case]
+#                      <pool>/<dataset>
+#
+# The dataset is created with
+#   aclmode=passthrough  aclinherit=passthrough  casesensitivity=mixed
+# because ZFS otherwise keeps its own ACL semantics or discards ACLs on chmod,
+# and the default case-sensitive dataset cannot serve case-insensitive SMB
+# names.  casesensitivity can only be set at creation time.
+#
+# The share stanza gets vfs objects = zfsacl and the nfs4:* parameters, and the
+# running service is refreshed so the new share is visible.
+set -eu
+
+LOCALBASE=${LOCALBASE:-/opt/local}
+SYSCONF=$LOCALBASE/etc/samba
+SMB_CONF=$SYSCONF/smb.conf
+
+DS=
+SHARE=
+MOUNTPOINT=
+OWNER=
+GROUP=
+MODE=
+MIXED_CASE=yes
+
+usage() {
+	echo "usage: $0 [--share NAME] [--mountpoint DIR] [--owner USER]" >&2
+	echo "          [--group GROUP] [--mode OCTAL] [--no-mixed-case]" >&2
+	echo "          <pool>/<dataset>" >&2
+	exit 2
+}
+
+while [ $# -gt 0 ]; do
+	case $1 in
+	--share)	[ $# -ge 2 ] || usage; SHARE=$2; shift 2 ;;
+	--share=*)	SHARE=${1#--share=}; shift ;;
+	--mountpoint)	[ $# -ge 2 ] || usage; MOUNTPOINT=$2; shift 2 ;;
+	--mountpoint=*)	MOUNTPOINT=${1#--mountpoint=}; shift ;;
+	--owner)	[ $# -ge 2 ] || usage; OWNER=$2; shift 2 ;;
+	--owner=*)	OWNER=${1#--owner=}; shift ;;
+	--group)	[ $# -ge 2 ] || usage; GROUP=$2; shift 2 ;;
+	--group=*)	GROUP=${1#--group=}; shift ;;
+	--mode)		[ $# -ge 2 ] || usage; MODE=$2; shift 2 ;;
+	--mode=*)	MODE=${1#--mode=}; shift ;;
+	--no-mixed-case) MIXED_CASE=no; shift ;;
+	-h|--help)	usage ;;
+	-*)		echo "$0: unknown option: $1" >&2; usage ;;
+	*)		[ -z "$DS" ] || usage; DS=$1; shift ;;
+	esac
+done
+
+[ -n "$DS" ] || usage
+[ "$(id -u)" -eq 0 ] || { echo "$0: run as root" >&2; exit 1; }
+command -v zfs >/dev/null 2>&1 || { echo "$0: zfs(1M) not found" >&2; exit 1; }
+[ -f "$SMB_CONF" ] || { echo "$0: $SMB_CONF missing; provision dd-samba first" >&2; exit 1; }
+
+case $DS in
+*[!A-Za-z0-9._:/-]*) echo "$0: invalid dataset name: $DS" >&2; exit 1 ;;
+esac
+
+if [ -z "$SHARE" ]; then
+	SHARE=${DS##*/}
+fi
+case $SHARE in
+*[!A-Za-z0-9._-]*) echo "$0: invalid share name: $SHARE" >&2; exit 1 ;;
+esac
+
+if zfs list "$DS" >/dev/null 2>&1; then
+	echo "dataset $DS already exists; setting aclmode/aclinherit only"
+	zfs set aclmode=passthrough "$DS"
+	zfs set aclinherit=passthrough "$DS"
+	if [ "$(zfs get -H -o value mounted "$DS" 2>/dev/null)" != yes ]; then
+		zfs mount "$DS"
+	fi
+else
+	if [ -n "$MOUNTPOINT" ]; then
+		mkdir -p "$(dirname "$MOUNTPOINT")"
+	fi
+	set -- create -o aclmode=passthrough -o aclinherit=passthrough
+	if [ "$MIXED_CASE" = yes ]; then
+		set -- "$@" -o casesensitivity=mixed
+	fi
+	if [ -n "$MOUNTPOINT" ]; then
+		set -- "$@" -o mountpoint="$MOUNTPOINT"
+	fi
+	zfs "$@" "$DS"
+fi
+
+if [ -z "$MOUNTPOINT" ]; then
+	MOUNTPOINT=$(zfs get -H -o value mountpoint "$DS")
+fi
+[ -d "$MOUNTPOINT" ] || { echo "$0: $MOUNTPOINT is not a directory" >&2; exit 1; }
+
+if [ -n "$OWNER" ] || [ -n "$GROUP" ]; then
+	chown "${OWNER:-root}:${GROUP:-root}" "$MOUNTPOINT"
+fi
+if [ -n "$MODE" ]; then
+	chmod "$MODE" "$MOUNTPOINT"
+fi
+
+if grep -q "^[[:space:]]*\[$SHARE\]" "$SMB_CONF"; then
+	echo "share [$SHARE] already in $SMB_CONF; not touched"
+else
+	[ -f "$SMB_CONF.pre-dd-samba-zfs" ] || cp -p "$SMB_CONF" "$SMB_CONF.pre-dd-samba-zfs"
+	cat >> "$SMB_CONF" <<EOF
+
+[$SHARE]
+   path = $MOUNTPOINT
+   read only = no
+   vfs objects = dfs_samba4 zfsacl
+   nfs4:mode = special
+   nfs4:acedup = merge
+   nfs4:chown = yes
+EOF
+	echo "added [$SHARE] (path $MOUNTPOINT) to $SMB_CONF"
+fi
+
+if svcs -H -o state svc:/pkgsrc/dd-samba:ad-dc 2>/dev/null | grep -q online; then
+	svcadm refresh svc:/pkgsrc/dd-samba:ad-dc || true
+	echo "refreshed svc:/pkgsrc/dd-samba:ad-dc"
+fi
+
+echo "dataset $DS (mountpoint $MOUNTPOINT) is ready for share [$SHARE]"

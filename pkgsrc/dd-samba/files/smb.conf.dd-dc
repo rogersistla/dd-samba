@@ -1,0 +1,79 @@
+# dd-samba default configuration: Samba Active Directory domain controller
+# with native ZFS (NFSv4) ACLs.
+#
+# This file is /opt/local/etc/samba/smb.conf after the package is installed.
+# It is DC-ready: "samba-tool domain provision --server-role=dc" accepts it,
+# unlike the upstream smb.conf.default which says server role = standalone.
+# The realm/workgroup here match the defaults of dd-samba-provision; to use
+# another realm run
+#
+#     dd-samba-provision --realm CORP.EXAMPLE.COM --domain CORP
+#
+# which rewrites this file (realm, workgroup and the netlogon path) before
+# calling samba-tool domain provision.  The upstream example is kept as
+# smb.conf.upstream.
+#
+# ZFS: vfs objects = zfsacl maps NT ACLs to native ZFS NFSv4 ACLs through
+# acl(2)/facl(2); do not combine it with acl_xattr.  The datasets behind the
+# shares should be created with (dd-samba-zfs-setup does this)
+#
+#     zfs create -o aclmode=passthrough -o aclinherit=passthrough \
+#                -o casesensitivity=mixed <pool>/<dataset>
+#
+# zfsacl:map_dacl_protected keeps an inherited-ACE-free ZFS ACL visible to
+# Windows as a protected DACL.
+
+[global]
+   server role = active directory domain controller
+   realm = EXAMPLE.COM
+   workgroup = EXAMPLE
+   # NetBIOS names are limited to 15 characters; provision derives one from
+   # the host name when this is not set.  dd-samba-provision sets a valid one
+   # for the host (or --netbios-name).
+   netbios name = DDSAMBA
+   idmap_ldb:use rfc2307 = yes
+
+   # The AD DC's own shares (sysvol/netlogon) use Samba's default ACL
+   # storage (acl_xattr); dfs_samba4 is mandatory on an AD DC.  ZFS data
+   # shares use the native NFSv4 ACL module instead:
+   #
+   #     vfs objects = dfs_samba4 zfsacl
+   #     nfs4:mode = special
+   #     nfs4:acedup = merge
+   #     nfs4:chown = yes
+   #     zfsacl:map_dacl_protected = yes
+   #
+   # as in the [data] example at the bottom; dd-samba-zfs-setup writes it.
+   # ZFS has no POSIX-draft (aclent_t) ACLs, so the POSIX ACLs that
+   # acl_xattr would also set on the file cannot be written: keep the NT
+   # ACL only in the xattr (ignore system ACLs).  The package also patches
+   # python/samba/provision to skip its POSIX ACL self-test when acl(2)
+   # GETACLCNT reports no POSIX-draft support.
+   vfs objects = dfs_samba4 acl_xattr
+   acl_xattr:ignore system acls = yes
+
+   # A DNS forwarder is optional with the SAMBA_INTERNAL DNS backend.
+   #dns forwarder = 10.255.7.1
+
+   log file = /var/log/samba/log.%m
+   max log size = 1000
+   logging = file
+
+[sysvol]
+   path = /var/db/samba4/sysvol
+   read only = no
+
+[netlogon]
+   path = /var/db/samba4/sysvol/example.com/scripts
+   read only = no
+
+# Example data share on a ZFS dataset (see dd-samba-zfs-setup).  Kept
+# commented so provisioning does not fail on a missing path.
+#[data]
+#   path = /data/samba
+#   read only = no
+#   vfs objects = dfs_samba4 zfsacl
+#   nfs4:mode = special
+#   nfs4:acedup = merge
+#   nfs4:chown = yes
+#   zfsacl:map_dacl_protected = yes

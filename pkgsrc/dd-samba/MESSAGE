@@ -1,0 +1,34 @@
+===========================================================================
+dd-samba: Samba Active Directory domain controller with native ZFS ACLs
+===========================================================================
+
+Default configuration: /opt/local/etc/samba/smb.conf
+  server role = active directory domain controller, realm EXAMPLE.COM,
+  workgroup EXAMPLE, vfs objects = zfsacl.  This file is safe for
+  "samba-tool domain provision --server-role=dc" (the stock pkgsrc package
+  ships a standalone-server smb.conf, which provisioning rejects).  The
+  unmodified upstream example is /opt/local/share/examples/dd-samba/
+  smb.conf.upstream.
+
+Provision the domain (realm/domain must match smb.conf; the helper rewrites
+smb.conf for you, then runs samba-tool domain provision):
+
+	/opt/local/sbin/dd-samba-provision \
+	    --realm EXAMPLE.COM --domain EXAMPLE
+
+Then enable the DC (samba(8), not smbd/nmbd):
+
+	/usr/sbin/svcadm enable svc:/pkgsrc/dd-samba:ad-dc
+
+ZFS-backed share (creates the dataset with aclmode/aclinherit=passthrough and
+casesensitivity=mixed, then adds a zfsacl share to smb.conf):
+
+	/opt/local/sbin/dd-samba-zfs-setup <pool>/<dataset> [share-name]
+
+Check ZFS ACL support:
+
+	ls /opt/local/lib/samba/vfs/zfsacl.so
+	smbclient -L localhost -U Administrator
+
+The service is disabled by default: start it only after provisioning.
+===========================================================================

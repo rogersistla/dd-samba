@@ -1,0 +1,100 @@
+dd-samba: Samba 4.21.9 as an Active Directory domain controller with native ZFS
+==============================================================================
+
+What differs from pkgsrc net/samba4
+-----------------------------------
+* Builds with --with-acl-support (the "acl" PKG_OPTION is on by default) and
+  --with-winbind (the AD DC's samba(8) starts winbindd as a child service).
+  4.21's provisioning runs an s3fs ACL test and fails with
+
+      ProvisioningError: Samba was compiled without the posix ACL support
+      that s3fs requires
+
+  when Samba was built --without-acl-support, as the stock package is.
+* Builds vfs_zfsacl.  Upstream only adds vfs_zfsacl to the default shared
+  module list when it finds FreeBSD's libsunacl header; on illumos the module
+  compiles against the native acl(2)/facl(2) ACE interface and works with ZFS
+  datasets, but must be requested with
+  --with-shared-modules=vfs_zfsacl.  Installed as
+  /opt/local/lib/samba/vfs/zfsacl.so.
+* Ships a DC default /opt/local/etc/samba/smb.conf instead of the upstream
+  standalone-server one:
+      server role = active directory domain controller
+      realm = EXAMPLE.COM
+      workgroup = EXAMPLE
+      vfs objects = dfs_samba4 acl_xattr
+      acl_xattr:ignore system acls = yes
+  plus the [sysvol] and [netlogon] shares Samba requires at provisioning.
+  acl_xattr is used for the DC's own shares because ZFS cannot store the
+  POSIX-draft ACLs the POSIX VFS would write; ignore system acls keeps only
+  the NT ACL in the xattr.  ZFS data shares use the native zfsacl module:
+      vfs objects = dfs_samba4 zfsacl
+      nfs4:mode = special
+      nfs4:acedup = merge
+      nfs4:chown = yes
+      zfsacl:map_dacl_protected = yes
+  (see the [data] example at the end of smb.conf and dd-samba-zfs-setup).
+* Patches python/samba/provision/__init__.py to skip the s3fs POSIX ACL
+  self-test when acl(2) GETACLCNT reports no POSIX-draft ACL support.  On
+  ZFS that test always fails; the ACLs are stored through the VFS instead.
+* Adds two helpers:
+
+  dd-samba-provision [--realm R] [--domain D] [--dns-forwarder IP]
+                     [--adminpass P]
+
+	Rewrites smb.conf so realm, workgroup and the netlogon path match,
+	backs up the old file, then runs
+
+	  samba-tool domain provision --server-role=dc --use-rfc2307 \
+	      --dns-backend=SAMBA_INTERNAL --realm=R --domain=D
+
+	The realm/workgroup must match smb.conf or provisioning aborts with
+	"must match chosen realm/domain"; the helper exists to avoid that
+	trap for realms other than EXAMPLE.COM.
+
+  dd-samba-zfs-setup [--share NAME] [--mountpoint DIR] [--owner USER]
+                     [--group GROUP] [--mode OCTAL] [--no-mixed-case]
+                     <pool>/<dataset>
+
+	Creates the dataset with aclmode=passthrough,
+	aclinherit=passthrough and casesensitivity=mixed, then appends a
+	zfsacl share to smb.conf and refreshes the service.
+
+ZFS notes
+---------
+vfs_zfsacl stores NT security descriptors as native ZFS NFSv4 ACLs.  Do not
+add acl_xattr on the same share: it would store the ACL in an xattr instead
+and the ZFS ACLs would diverge.  ZFS datasets served by Samba should have
+
+	zfs set aclmode=passthrough <dataset>
+	zfs set aclinherit=passthrough <dataset>
+
+and, for case-insensitive SMB names, be created with
+casesensitivity=mixed (this property is set at dataset creation only).
+
+The AD DC state lives in /var/db/samba4 (sysvol, netlogon, sam.ldb); those
+shares use Samba's acl_xattr storage because ZFS cannot store the POSIX-draft
+ACLs the POSIX VFS would also set.  ZFS data shares use native zfsacl ACLs.
+
+Service management
+------------------
+The DC is the samba(8) binary; smbd/nmbd/winbindd must not be used with a
+domain-controller smb.conf.  The package provides one SMF instance:
+
+	svcadm enable svc:/pkgsrc/dd-samba:ad-dc
+	svcs -l svc:/pkgsrc/dd-samba:ad-dc
+
+It runs "samba --foreground --no-process-group" in the service contract
+(startd duration=child, like pkgsrc caddy).  It is disabled by default; enable
+it after dd-samba-provision (before that, there is no sam.ldb and the service
+would go to maintenance).
+
+TLS
+---
+dd-samba-provision pre-generates /var/db/samba4/private/tls/{key,cert,ca}.pem
+with OpenSSL.  Samba would otherwise generate them with GnuTLS at first start,
+and GnuTLS 3.8.11 aborts on illumos through memset_s (kdc workers die with
+SIGABRT).  The package depends on gnutls>=3.8.11nb2, which uses gnulib's
+memset fallback instead (see packaging/gnutls-fix in the source project).
+
+Licence: GPL-3.0 (Samba).  Packaging and helper scripts: MPL-2.0.
